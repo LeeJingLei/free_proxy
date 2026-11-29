@@ -20,8 +20,18 @@
 #define MANAGED_LINE "# Managed by free_proxy wsl-dns\n"
 #define LOCAL_DNS "127.77.81.1"
 #define DOH_URL "https://dns.google/dns-query"
-#define PROBE_HOST "www.google.com"
-#define PROBE_URL "https://" PROBE_HOST "/generate_204"
+struct https_target {
+    const char *host;
+    const char *url;
+    long status;
+};
+
+static const struct https_target HTTPS_TARGETS[] = {
+    {"www.google.com", "https://www.google.com/generate_204", 204},
+    {"chatgpt.com", "https://chatgpt.com/codex/install.sh", 200},
+};
+
+#define HTTPS_TARGET_COUNT (sizeof(HTTPS_TARGETS) / sizeof(HTTPS_TARGETS[0]))
 
 static bool has_wsl_resolver(void) {
     char target[sizeof(WSL_RESOLVER)];
@@ -55,10 +65,10 @@ static size_t discard_body(char *data, size_t size, size_t count, void *context)
     return size * count;
 }
 
-static bool probe(const char *proxy, const char *address) {
+static bool probe(const struct https_target *target, const char *proxy, const char *address) {
     CURL *curl = curl_easy_init();
     struct curl_slist *resolve = NULL;
-    char entry[sizeof(PROBE_HOST ":443:") + INET_ADDRSTRLEN];
+    char entry[128];
     long status = 0;
     bool success = false;
 
@@ -66,14 +76,14 @@ static bool probe(const char *proxy, const char *address) {
         return false;
     }
     if (address != NULL) {
-        snprintf(entry, sizeof(entry), "%s:443:%s", PROBE_HOST, address);
+        snprintf(entry, sizeof(entry), "%s:443:%s", target->host, address);
         resolve = curl_slist_append(NULL, entry);
         if (resolve == NULL) {
             curl_easy_cleanup(curl);
             return false;
         }
     }
-    if (curl_easy_setopt(curl, CURLOPT_URL, PROBE_URL) == CURLE_OK &&
+    if (curl_easy_setopt(curl, CURLOPT_URL, target->url) == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_PROXY, proxy == NULL ? "" : proxy) == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_NOPROXY, proxy == NULL ? "*" : "") == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_RESOLVE, resolve) == CURLE_OK &&
@@ -84,14 +94,14 @@ static bool probe(const char *proxy, const char *address) {
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discard_body) == CURLE_OK &&
         curl_easy_perform(curl) == CURLE_OK &&
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) == CURLE_OK) {
-        success = status == 204;
+        success = status == target->status;
     }
     curl_easy_cleanup(curl);
     curl_slist_free_all(resolve);
     return success;
 }
 
-static bool probe_dns(struct in_addr address) {
+static bool probe_dns(const struct https_target *target, struct in_addr address) {
     struct __res_state resolver = {0};
     unsigned char answer[4096];
     ns_msg message;
@@ -106,7 +116,7 @@ static bool probe_dns(struct in_addr address) {
     };
     resolver.retrans = 5;
     resolver.retry = 1;
-    length = res_nquery(&resolver, PROBE_HOST, ns_c_in, ns_t_a, answer, sizeof(answer));
+    length = res_nquery(&resolver, target->host, ns_c_in, ns_t_a, answer, sizeof(answer));
     res_nclose(&resolver);
     if (length < 0 || (size_t)length > sizeof(answer) ||
         ns_initparse(answer, length, &message) != 0) {
@@ -120,7 +130,7 @@ static bool probe_dns(struct in_addr address) {
             ns_rr_type(record) == ns_t_a && ns_rr_class(record) == ns_c_in &&
             ns_rr_rdlen(record) == sizeof(struct in_addr) &&
             inet_ntop(AF_INET, ns_rr_rdata(record), candidate, sizeof(candidate)) != NULL &&
-            probe(NULL, candidate)) {
+            probe(target, NULL, candidate)) {
             return true;
         }
     }
@@ -411,6 +421,19 @@ static int write_resolver(const char *path, const char *server) {
     return fclose(replacement) == 0 && success ? 0 : -1;
 }
 
+static bool verify_https(const char *proxy) {
+    bool success = true;
+
+    for (size_t index = 0; index < HTTPS_TARGET_COUNT; ++index) {
+        if (!probe(&HTTPS_TARGETS[index], proxy, NULL)) {
+            fprintf(stderr, "%s HTTPS probe failed for %s.\n",
+                    proxy == NULL ? "Transparent" : "SOCKS5", HTTPS_TARGETS[index].host);
+            success = false;
+        }
+    }
+    return success;
+}
+
 static int update_resolver(const char *server) {
     char directory[] = "/etc/.free_proxy-dns.XXXXXX";
     char original[sizeof(directory) + sizeof("/original")];
@@ -435,7 +458,7 @@ static int update_resolver(const char *server) {
     } else if (write_resolver(replacement, server) != 0 ||
                !has_wsl_resolver() || rename(replacement, RESOLVER) != 0) {
         fputs("Could not replace the WSL-generated resolver.\n", stderr);
-    } else if (probe(NULL, NULL)) {
+    } else if (verify_https(NULL)) {
         printf("WSL DNS now uses %s. Restore with: sudo free_proxy wsl-dns restore\n", server);
         result = 0;
     } else if (rename(original, RESOLVER) == 0) {
@@ -463,7 +486,7 @@ static int repair_dns(int lock_fd) {
         fputs("Could not initialize HTTPS verification.\n", stderr);
         return -1;
     }
-    if (probe(NULL, NULL)) {
+    if (verify_https(NULL)) {
         puts("System DNS and HTTPS already work.");
         return 0;
     }
@@ -479,7 +502,7 @@ static int repair_dns(int lock_fd) {
     }
     snprintf(proxy, sizeof(proxy), "socks5h://%s:%u", server, config.proxy_port);
     if (!fp_daemon_matches_config(&config) || !fp_firewall_is_enabled(&config) ||
-        !probe(proxy, NULL)) {
+        !verify_https(proxy)) {
         fputs("The configured proxy must be active and pass the SOCKS5 HTTPS probe.\n", stderr);
         return -1;
     }
@@ -490,12 +513,18 @@ static int repair_dns(int lock_fd) {
         return -1;
     }
     (void)inet_pton(AF_INET, LOCAL_DNS, &local);
-    if (probe_dns(local)) {
+    result = 0;
+    for (size_t index = 0; index < HTTPS_TARGET_COUNT; ++index) {
+        if (!probe_dns(&HTTPS_TARGETS[index], local)) {
+            fprintf(stderr, "Could not verify DNS-over-HTTPS and transparent access for %s.\n",
+                    HTTPS_TARGETS[index].host);
+            result = -1;
+        }
+    }
+    if (result == 0) {
         result = update_resolver(LOCAL_DNS);
     } else {
-        fputs("DNS-over-HTTPS through SOCKS5 failed verification. Existing resolver preserved.\n",
-              stderr);
-        result = -1;
+        fputs("Existing resolver preserved.\n", stderr);
     }
     if (result != 0 && !has_managed_resolver()) {
         (void)kill(dns_pid, SIGTERM);

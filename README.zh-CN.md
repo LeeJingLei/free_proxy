@@ -174,7 +174,7 @@ curl -4 https://api.ipify.org
 `127.77.81.1:53` 启动 DNS 转发，通过现有 SOCKS5 访问 Google DNS-over-HTTPS。
 单标签名称、搜索域、常见局域网域名和反向查询仍交给原 WSL DNS。
 程序只接管指向 `/mnt/wsl/resolv.conf` 的 WSL 生成链接，并在切换前后验证
-HTTPS。切换后验证失败时会恢复原链接。
+Google 连通性和 Codex 安装脚本的 HTTPS 请求。切换后验证失败时会恢复原链接。
 可用 `sudo free_proxy wsl-dns restore` 手动恢复。该命令不修改
 `/etc/wsl.conf`，因此 WSL 重启后可能需要重新运行。
 | `apt` 可用但 `ping` 失败 | 这是预期行为：`ping` 使用 ICMP，当前 TCP 代理无法处理。 |
