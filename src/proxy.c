@@ -308,7 +308,7 @@ int fp_proxy_run(const struct fp_config *config, int ready_fd) {
     sigset_t child_signal_mask;
     bool wsl = fp_is_wsl2();
     bool dns_failure_reported = false;
-    time_t next_dns_attempt = 0;
+    time_t next_dns_check = 0;
     int result = 0;
 
     keep_running = 1;
@@ -346,15 +346,21 @@ int fp_proxy_run(const struct fp_config *config, int ready_fd) {
         pid_t child;
         sigset_t previous_signal_mask;
 
-        if (keep_running && wsl && dns_child == 0 && time(NULL) >= next_dns_attempt) {
-            pid_t child_pid = start_wsl_dns(config, listener, ready_fd, &child_signal_mask);
-
-            if (child_pid < 0 && !dns_failure_reported) {
-                fputs("Could not activate WSL DNS; keeping the system resolver. Will retry.\n",
-                      stderr);
+        if (keep_running && wsl && time(NULL) >= next_dns_check) {
+            /* WSL can regenerate its resolver link after systemd starts the proxy. */
+            if (dns_child > 0 && fp_wsl_dns_has_generated_link()) {
+                (void)stop_wsl_dns(&child_signal_mask);
             }
-            dns_failure_reported = child_pid < 0;
-            next_dns_attempt = time(NULL) + 5;
+            if (dns_child == 0) {
+                pid_t child_pid = start_wsl_dns(config, listener, ready_fd, &child_signal_mask);
+
+                if (child_pid < 0 && !dns_failure_reported) {
+                    fputs("Could not activate WSL DNS; keeping the system resolver. Will retry.\n",
+                          stderr);
+                }
+                dns_failure_reported = child_pid < 0;
+            }
+            next_dns_check = time(NULL) + 5;
         }
         signal_ready(ready_fd, 'R');
         ready_fd = -1;

@@ -87,10 +87,13 @@ int fp_refresh_running_wsl_proxy(void) {
         return -1;
     }
     if (fp_config_load(&config) == 0 && fp_daemon_matches_config(&config) &&
-        !fp_daemon_manages_wsl_dns()) {
+        !fp_daemon_uses_current_binary()) {
         result = fp_autostart_restart_running();
         if (result > 0) {
-            result = activate_proxy_locked(&config);
+            result = fp_stop_daemon();
+            if (result == 0) {
+                result = activate_proxy_locked(&config);
+            }
         }
     }
     fp_lock_release(lock_fd);

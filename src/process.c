@@ -387,6 +387,20 @@ bool fp_daemon_manages_wsl_dns(void) {
            manages_wsl_dns && process_is_ours(pid, start_time);
 }
 
+bool fp_daemon_uses_current_binary(void) {
+    pid_t pid = fp_read_pid();
+    char path[64];
+    struct stat running;
+    struct stat current;
+
+    if (pid <= 1) {
+        return false;
+    }
+    snprintf(path, sizeof(path), "/proc/%ld/exe", (long)pid);
+    return stat(path, &running) == 0 && stat("/proc/self/exe", &current) == 0 &&
+           running.st_dev == current.st_dev && running.st_ino == current.st_ino;
+}
+
 int fp_start_daemon(const struct fp_config *config) {
     pid_t pid;
     int ready_pipe[2];

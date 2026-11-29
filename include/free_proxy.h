@@ -211,10 +211,12 @@ int fp_write_pid(const struct fp_config *config);
 void fp_remove_pid(void);
 bool fp_daemon_matches_config(const struct fp_config *config);
 bool fp_daemon_manages_wsl_dns(void);
+bool fp_daemon_uses_current_binary(void);
 
 int fp_proxy_run(const struct fp_config *config, int ready_fd);
 bool fp_is_wsl2(void);
 bool fp_wsl_dns_is_managed(void);
+bool fp_wsl_dns_has_generated_link(void);
 pid_t fp_wsl_dns_start(const struct fp_config *config, int listener, int ready_fd);
 int fp_wsl_dns_restore(void);
 int fp_refresh_running_wsl_proxy(void);

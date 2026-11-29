@@ -25,7 +25,7 @@
 #define LOCAL_DNS "127.77.81.1"
 #define DOH_URL "https://dns.google/dns-query"
 
-static bool has_wsl_resolver(void) {
+bool fp_wsl_dns_has_generated_link(void) {
     char target[sizeof(WSL_RESOLVER)];
     ssize_t length = readlink(RESOLVER, target, sizeof(target));
 
@@ -394,7 +394,7 @@ static int update_resolver(bool enable) {
     }
     snprintf(replacement, sizeof(replacement), "%s/replacement", directory);
     if (enable) {
-        if (write_resolver(replacement, LOCAL_DNS) == 0 && has_wsl_resolver()) {
+        if (write_resolver(replacement, LOCAL_DNS) == 0 && fp_wsl_dns_has_generated_link()) {
             result = rename(replacement, RESOLVER);
         }
     } else if (symlink(WSL_RESOLVER, replacement) == 0 && fp_wsl_dns_is_managed()) {
@@ -425,7 +425,7 @@ pid_t fp_wsl_dns_start(const struct fp_config *config, int listener, int ready_f
         return -1;
     }
     /* Leave other resolver managers and user-supplied DNS alone. */
-    if (!has_wsl_resolver()) {
+    if (!fp_wsl_dns_has_generated_link()) {
         return 0;
     }
     if (inet_ntop(AF_INET, &config->proxy_addr, address, sizeof(address)) == NULL) {
