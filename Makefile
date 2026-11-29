@@ -1,7 +1,7 @@
 CC ?= cc
 CPPFLAGS := -D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L -Iinclude
 CFLAGS := -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror
-LDLIBS := -lncursesw -lcurl -lpthread
+LDLIBS := -lncursesw -lcurl -lpthread -lresolv
 TEST_LDLIBS := -lcurl -lpthread
 
 APT_GET ?= apt-get

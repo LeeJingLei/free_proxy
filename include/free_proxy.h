@@ -210,6 +210,7 @@ void fp_remove_pid(void);
 bool fp_daemon_matches_config(const struct fp_config *config);
 
 int fp_proxy_run(const struct fp_config *config, int ready_fd);
+int fp_wsl_dns(bool restore);
 int fp_socks5_drain_bind(int socket_fd);
 
 struct fp_stats_conn_view {

@@ -168,6 +168,14 @@ curl -4 https://api.ipify.org
 | 界面显示 `iptables 已禁用` | 执行 `sudo free_proxy`，按 `s` 后确认状态变为已启用。若缺少 `iptables` 命令，请安装该软件包。 |
 | 无法开启开机自启 | 在 systemd 主机上先执行 `sudo make install`，并使用 `/usr/local/bin/free_proxy`，不要只运行 `build/free_proxy`。无 systemd 时会干净跳过开机自启。 |
 | 停用或卸载失败 | 再执行 `sudo free_proxy disable` 或 `sudo make uninstall`。现已兼容路径不一致或 `(deleted)` 二进制；若仍失败，检查 `12345` 端口和 `FPROXY_OUT` 规则。 |
+
+如果 WSL 2 能通过显式 SOCKS5 请求访问网页，但系统 DNS 解析后透明转发失败，
+可运行 `sudo free_proxy wsl-dns apply`。程序会自动识别 WSL 2，使用已配置
+的 SOCKS5 主机地址探测其 DNS 服务（端口 53），并验证 HTTPS。Clash 的 DNS
+监听需能从 WSL 访问，并返回可用于透明转发的地址。程序只接管指向
+`/mnt/wsl/resolv.conf` 的 WSL 生成链接。切换后验证失败时会恢复原链接。
+可用 `sudo free_proxy wsl-dns restore` 手动恢复。该命令不修改
+`/etc/wsl.conf`，因此 WSL 重启后可能需要重新运行。
 | `apt` 可用但 `ping` 失败 | 这是预期行为：`ping` 使用 ICMP，当前 TCP 代理无法处理。 |
 
 ## 限制
