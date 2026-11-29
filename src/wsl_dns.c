@@ -3,6 +3,10 @@
 #include <arpa/inet.h>
 #include <arpa/nameser.h>
 #include <curl/curl.h>
+#include <grp.h>
+#include <poll.h>
+#include <signal.h>
+#include <time.h>
 #include <resolv.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +18,8 @@
 #define RESOLVER "/etc/resolv.conf"
 #define WSL_RESOLVER "/mnt/wsl/resolv.conf"
 #define MANAGED_LINE "# Managed by free_proxy wsl-dns\n"
+#define LOCAL_DNS "127.77.81.1"
+#define DOH_URL "https://dns.google/dns-query"
 #define PROBE_HOST "www.google.com"
 #define PROBE_URL "https://" PROBE_HOST "/generate_204"
 
@@ -98,7 +104,7 @@ static bool probe_dns(struct in_addr address) {
     resolver.nsaddr_list[0] = (struct sockaddr_in){
         .sin_family = AF_INET, .sin_port = htons(53), .sin_addr = address
     };
-    resolver.retrans = 2;
+    resolver.retrans = 5;
     resolver.retry = 1;
     length = res_nquery(&resolver, PROBE_HOST, ns_c_in, ns_t_a, answer, sizeof(answer));
     res_nclose(&resolver);
@@ -119,6 +125,256 @@ static bool probe_dns(struct in_addr address) {
         }
     }
     return false;
+}
+
+struct dns_response {
+    unsigned char data[65535];
+    size_t length;
+};
+
+static size_t receive_dns(char *data, size_t size, size_t count, void *context) {
+    struct dns_response *response = context;
+    size_t length = size * count;
+
+    if (length > sizeof(response->data) - response->length) {
+        return 0;
+    }
+    memcpy(response->data + response->length, data, length);
+    response->length += length;
+    return length;
+}
+
+static int query_doh(const char *proxy, const unsigned char *query, size_t length,
+                     struct dns_response *response) {
+    CURL *curl = curl_easy_init();
+    struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/dns-message");
+    long status = 0;
+    int result = -1;
+
+    response->length = 0;
+    if (curl != NULL && headers != NULL &&
+        curl_easy_setopt(curl, CURLOPT_URL, DOH_URL) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_PROXY, proxy) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_NOPROXY, "") == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 2500L) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 3500L) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, query) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)length) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive_dns) == CURLE_OK &&
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, response) == CURLE_OK &&
+        curl_easy_perform(curl) == CURLE_OK &&
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) == CURLE_OK &&
+        status == 200 && response->length >= NS_HFIXEDSZ &&
+        (response->data[2] & 0x80) != 0 && memcmp(query, response->data, 2) == 0) {
+        result = (int)response->length;
+    }
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    return result;
+}
+
+static bool has_suffix(const char *name, const char *suffix) {
+    size_t length = strlen(name);
+    size_t suffix_length = strlen(suffix);
+
+    return suffix_length > 0 && length >= suffix_length &&
+           strcasecmp(name + length - suffix_length, suffix) == 0 &&
+           (length == suffix_length || name[length - suffix_length - 1] == '.');
+}
+
+static bool is_local_query(const ns_rr *question, const struct __res_state *original) {
+    const char *name = ns_rr_name(*question);
+
+    if (ns_rr_type(*question) == ns_t_ptr || strchr(name, '.') == NULL ||
+        has_suffix(name, "lan") || has_suffix(name, "local") || has_suffix(name, "home.arpa")) {
+        return true;
+    }
+    for (size_t index = 0; index < MAXDNSRCH && original->dnsrch[index] != NULL; ++index) {
+        if (has_suffix(name, original->dnsrch[index])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static size_t question_end(const unsigned char *query, size_t length) {
+    int name_length = dn_skipname(query + NS_HFIXEDSZ, query + length);
+    size_t end;
+
+    if (name_length < 0) {
+        return 0;
+    }
+    end = NS_HFIXEDSZ + (size_t)name_length + NS_QFIXEDSZ;
+    return end <= length ? end : 0;
+}
+
+static int short_response(const unsigned char *query, size_t length, unsigned char flags,
+                          unsigned char rcode, struct dns_response *response) {
+    size_t end = question_end(query, length);
+
+    if (end == 0) {
+        return -1;
+    }
+    memcpy(response->data, query, end);
+    response->data[2] |= flags;
+    response->data[3] = rcode;
+    memset(response->data + 6, 0, 6);
+    return (int)end;
+}
+
+static int forward_dns(const char *proxy, struct __res_state *original,
+                       unsigned char *query, size_t length, struct dns_response *response) {
+    ns_msg message;
+    ns_rr question;
+    int result;
+
+    if (ns_initparse(query, (int)length, &message) != 0 ||
+        ns_msg_getflag(message, ns_f_qr) || ns_msg_count(message, ns_s_qd) != 1 ||
+        ns_parserr(&message, ns_s_qd, 0, &question) != 0) {
+        return -1;
+    }
+    if (is_local_query(&question, original)) {
+        result = res_nsend(original, query, (int)length, response->data, sizeof(response->data));
+    } else {
+        result = query_doh(proxy, query, length, response);
+    }
+    if (result >= NS_HFIXEDSZ && (size_t)result <= sizeof(response->data)) {
+        return result;
+    }
+    return short_response(query, length, 0x80, 0x82, response);
+}
+
+static int open_local_dns(int type) {
+    struct sockaddr_in local = {.sin_family = AF_INET, .sin_port = htons(53)};
+    int socket_fd = socket(AF_INET, type | SOCK_CLOEXEC, 0);
+
+    (void)inet_pton(AF_INET, LOCAL_DNS, &local.sin_addr);
+    if (socket_fd >= 0 && bind(socket_fd, (struct sockaddr *)&local, sizeof(local)) != 0) {
+        close(socket_fd);
+        return -1;
+    }
+    return socket_fd;
+}
+
+static void reply_tcp(int listener, const char *proxy, struct __res_state *original) {
+    struct timeval timeout = {.tv_sec = 2};
+    unsigned char query[4096];
+    struct dns_response response;
+    uint16_t length;
+    int result;
+    int client = accept(listener, NULL, NULL);
+
+    if (client < 0) {
+        return;
+    }
+    if (setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
+        setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0 &&
+        recv(client, &length, sizeof(length), MSG_WAITALL) == sizeof(length)) {
+        length = ntohs(length);
+        if (length >= NS_HFIXEDSZ && length <= sizeof(query) &&
+            recv(client, query, length, MSG_WAITALL) == length) {
+            result = forward_dns(proxy, original, query, length, &response);
+            if (result > 0) {
+                length = htons((uint16_t)result);
+                if (send(client, &length, sizeof(length), MSG_NOSIGNAL) == sizeof(length)) {
+                    size_t sent = 0;
+
+                    while (sent < (size_t)result) {
+                        ssize_t count = send(client, response.data + sent,
+                                             (size_t)result - sent, MSG_NOSIGNAL);
+                        if (count <= 0) {
+                            break;
+                        }
+                        sent += (size_t)count;
+                    }
+                }
+            }
+        }
+    }
+    close(client);
+}
+
+static void reply_udp(int listener, const char *proxy, struct __res_state *original) {
+    struct sockaddr_in client;
+    socklen_t client_length = sizeof(client);
+    unsigned char query[4096];
+    struct dns_response response;
+    ssize_t length = recvfrom(listener, query, sizeof(query), 0,
+                              (struct sockaddr *)&client, &client_length);
+    int result;
+
+    if (length < NS_HFIXEDSZ) {
+        return;
+    }
+    result = forward_dns(proxy, original, query, (size_t)length, &response);
+    if (result > 512) {
+        result = short_response(query, (size_t)length, 0x82, 0x80, &response);
+    }
+    if (result > 0) {
+        (void)sendto(listener, response.data, (size_t)result, 0,
+                     (struct sockaddr *)&client, client_length);
+    }
+}
+
+static void serve_dns(int udp, int tcp, const char *proxy, struct __res_state *original) {
+    struct pollfd listeners[] = {{.fd = udp, .events = POLLIN}, {.fd = tcp, .events = POLLIN}};
+    time_t startup_deadline = time(NULL) + 90;
+    bool was_managed = false;
+
+    while (true) {
+        if (has_managed_resolver()) {
+            was_managed = true;
+        } else if (was_managed || time(NULL) >= startup_deadline) {
+            return;
+        }
+        if (poll(listeners, 2, 1000) < 0) {
+            return;
+        }
+        if (listeners[0].revents & POLLIN) {
+            reply_udp(udp, proxy, original);
+        }
+        if (listeners[1].revents & POLLIN) {
+            reply_tcp(tcp, proxy, original);
+        }
+    }
+}
+
+static pid_t start_dns(const char *proxy, int lock_fd) {
+    struct __res_state original = {0};
+    int udp = -1;
+    int tcp = -1;
+    pid_t pid = -1;
+
+    if (res_ninit(&original) != 0) {
+        return -1;
+    }
+    original.retrans = 1;
+    original.retry = 1;
+    udp = open_local_dns(SOCK_DGRAM);
+    tcp = open_local_dns(SOCK_STREAM);
+    if (udp >= 0 && tcp >= 0 && listen(tcp, 16) == 0) {
+        pid = fork();
+        if (pid == 0) {
+            (void)close(lock_fd);
+            if (setsid() >= 0 && freopen("/dev/null", "r", stdin) != NULL &&
+                freopen("/dev/null", "w", stdout) != NULL &&
+                freopen("/dev/null", "w", stderr) != NULL &&
+                setgroups(0, NULL) == 0 && setgid(65534) == 0 && setuid(65534) == 0) {
+                serve_dns(udp, tcp, proxy, &original);
+            }
+            _exit(0);
+        }
+    }
+    if (udp >= 0) {
+        close(udp);
+    }
+    if (tcp >= 0) {
+        close(tcp);
+    }
+    res_nclose(&original);
+    return pid;
 }
 
 static int write_resolver(const char *path, const char *server) {
@@ -195,10 +451,13 @@ static int update_resolver(const char *server) {
     return result;
 }
 
-static int repair_dns(void) {
+static int repair_dns(int lock_fd) {
     struct fp_config config;
     char server[INET_ADDRSTRLEN];
     char proxy[sizeof("socks5h://") + INET_ADDRSTRLEN + sizeof(":65535")];
+    struct in_addr local;
+    pid_t dns_pid;
+    int result;
 
     if (fp_web_probe_init() != 0) {
         fputs("Could not initialize HTTPS verification.\n", stderr);
@@ -224,12 +483,24 @@ static int repair_dns(void) {
         fputs("The configured proxy must be active and pass the SOCKS5 HTTPS probe.\n", stderr);
         return -1;
     }
-    if (!probe_dns(config.proxy_addr)) {
-        fprintf(stderr, "DNS at %s:53 did not provide a working address. Existing resolver preserved.\n",
-                server);
+    dns_pid = start_dns(proxy, lock_fd);
+    if (dns_pid < 0) {
+        fprintf(stderr, "Could not start the local DNS listener at %s:53. Existing resolver preserved.\n",
+                LOCAL_DNS);
         return -1;
     }
-    return update_resolver(server);
+    (void)inet_pton(AF_INET, LOCAL_DNS, &local);
+    if (probe_dns(local)) {
+        result = update_resolver(LOCAL_DNS);
+    } else {
+        fputs("DNS-over-HTTPS through SOCKS5 failed verification. Existing resolver preserved.\n",
+              stderr);
+        result = -1;
+    }
+    if (result != 0 && !has_managed_resolver()) {
+        (void)kill(dns_pid, SIGTERM);
+    }
+    return result;
 }
 
 int fp_wsl_dns(bool restore) {
@@ -250,7 +521,7 @@ int fp_wsl_dns(bool restore) {
     if (restore) {
         result = has_wsl_resolver() ? 0 : update_resolver(NULL);
     } else {
-        result = repair_dns();
+        result = repair_dns(lock_fd);
     }
     fp_lock_release(lock_fd);
     return result;
