@@ -26,17 +26,21 @@ static int ensure_runtime_dir(void) {
 }
 
 static int read_process_record(pid_t *pid, unsigned long long *start_time,
-                               struct fp_config *config) {
+                               struct fp_config *config, bool *manages_wsl_dns) {
     FILE *file;
     long parsed_pid;
     char address[INET_ADDRSTRLEN];
     unsigned int port;
+    char capability[24] = "";
+    int fields;
 
     file = fopen(FP_PID_PATH, "r");
     if (file == NULL) {
         return -1;
     }
-    if (fscanf(file, "%ld %llu %15s %u", &parsed_pid, start_time, address, &port) != 4 ||
+    fields = fscanf(file, "%ld %llu %15s %u %23s", &parsed_pid, start_time, address, &port,
+                    capability);
+    if (fields < 4 ||
         parsed_pid <= 1 || port > 65535 || inet_pton(AF_INET, address, &config->proxy_addr) != 1) {
         fclose(file);
         return -1;
@@ -44,6 +48,9 @@ static int read_process_record(pid_t *pid, unsigned long long *start_time,
     fclose(file);
     config->proxy_port = (unsigned short)port;
     *pid = (pid_t)parsed_pid;
+    if (manages_wsl_dns != NULL) {
+        *manages_wsl_dns = strcmp(capability, "wsl-dns") == 0;
+    }
     return 0;
 }
 
@@ -305,7 +312,7 @@ pid_t fp_read_pid(void) {
     unsigned long long start_time;
     struct fp_config config;
 
-    return read_process_record(&pid, &start_time, &config) == 0 ? pid : -1;
+    return read_process_record(&pid, &start_time, &config, NULL) == 0 ? pid : -1;
 }
 
 int fp_write_pid(const struct fp_config *config) {
@@ -324,7 +331,7 @@ int fp_write_pid(const struct fp_config *config) {
     if (file == NULL) {
         return -1;
     }
-    if (fprintf(file, "%ld %llu %s %u\n", (long)getpid(), start_time, address,
+    if (fprintf(file, "%ld %llu %s %u wsl-dns\n", (long)getpid(), start_time, address,
                 config->proxy_port) < 0 ||
         fclose(file) != 0) {
         return -1;
@@ -364,10 +371,20 @@ bool fp_daemon_matches_config(const struct fp_config *config) {
     unsigned long long start_time;
     struct fp_config running_config;
 
-    return read_process_record(&pid, &start_time, &running_config) == 0 &&
+    return read_process_record(&pid, &start_time, &running_config, NULL) == 0 &&
            process_is_ours(pid, start_time) &&
            running_config.proxy_port == config->proxy_port &&
            running_config.proxy_addr.s_addr == config->proxy_addr.s_addr;
+}
+
+bool fp_daemon_manages_wsl_dns(void) {
+    pid_t pid;
+    unsigned long long start_time;
+    struct fp_config config;
+    bool manages_wsl_dns;
+
+    return read_process_record(&pid, &start_time, &config, &manages_wsl_dns) == 0 &&
+           manages_wsl_dns && process_is_ours(pid, start_time);
 }
 
 int fp_start_daemon(const struct fp_config *config) {
@@ -381,7 +398,7 @@ int fp_start_daemon(const struct fp_config *config) {
     unsigned long long start_time;
     struct fp_config running_config;
 
-    if (read_process_record(&pid, &start_time, &running_config) == 0) {
+    if (read_process_record(&pid, &start_time, &running_config, NULL) == 0) {
         if (process_is_ours(pid, start_time) &&
             running_config.proxy_port == config->proxy_port &&
             running_config.proxy_addr.s_addr == config->proxy_addr.s_addr) {
@@ -441,7 +458,7 @@ int fp_stop_daemon(void) {
     struct fp_config config;
     unsigned long long actual_start_time;
 
-    if (read_process_record(&pid, &start_time, &config) == 0) {
+    if (read_process_record(&pid, &start_time, &config, NULL) == 0) {
         if (process_start_time(pid, &actual_start_time) == 0 && actual_start_time == start_time) {
             if (process_is_ours(pid, start_time)) {
                 if (stop_process(pid, start_time) != 0) {

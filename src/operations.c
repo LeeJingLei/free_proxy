@@ -11,7 +11,8 @@
 static int activate_proxy_locked(const struct fp_config *config) {
     int result = -1;
 
-    if (fp_daemon_matches_config(config) && fp_firewall_is_enabled(config)) {
+    if (fp_daemon_matches_config(config) && fp_firewall_is_enabled(config) &&
+        (!fp_is_wsl2() || fp_daemon_manages_wsl_dns())) {
         result = 0;
         return result;
     }
@@ -73,6 +74,29 @@ int fp_enable_saved_proxy(void) {
     return result;
 }
 
+int fp_refresh_running_wsl_proxy(void) {
+    struct fp_config config;
+    int lock_fd;
+    int result = 0;
+
+    if (!fp_is_wsl2()) {
+        return 0;
+    }
+    lock_fd = fp_lock_acquire();
+    if (lock_fd < 0) {
+        return -1;
+    }
+    if (fp_config_load(&config) == 0 && fp_daemon_matches_config(&config) &&
+        !fp_daemon_manages_wsl_dns()) {
+        result = fp_autostart_restart_running();
+        if (result > 0) {
+            result = activate_proxy_locked(&config);
+        }
+    }
+    fp_lock_release(lock_fd);
+    return result;
+}
+
 int fp_set_bypass(const char *bypass_list) {
     struct fp_config config;
     struct fp_config previous_config;
@@ -105,14 +129,16 @@ int fp_disable_proxy(void) {
     int lock_fd = fp_lock_acquire();
     int firewall_result;
     int daemon_result;
+    int dns_result;
 
     if (lock_fd < 0) {
         return -1;
     }
     daemon_result = fp_stop_daemon();
+    dns_result = daemon_result == 0 && fp_is_wsl2() ? fp_wsl_dns_restore() : 0;
     firewall_result = fp_firewall_disable();
     fp_lock_release(lock_fd);
-    return firewall_result == 0 && daemon_result == 0 ? 0 : -1;
+    return firewall_result == 0 && daemon_result == 0 && dns_result == 0 ? 0 : -1;
 }
 
 int fp_uninstall(void) {
@@ -120,6 +146,7 @@ int fp_uninstall(void) {
     int stop_result;
     int firewall_result;
     int service_result;
+    int dns_result;
     int binary_result = 0;
 
     if (lock_fd < 0) {
@@ -135,6 +162,7 @@ int fp_uninstall(void) {
     if (firewall_result != 0) {
         firewall_result = fp_firewall_disable();
     }
+    dns_result = stop_result == 0 && fp_is_wsl2() ? fp_wsl_dns_restore() : 0;
     fp_remove_pid();
     (void)unlink(FP_CONFIG_PATH);
     (void)unlink(FP_UI_LANGUAGE_PATH);
@@ -145,7 +173,8 @@ int fp_uninstall(void) {
     if (unlink(FP_INSTALLED_BINARY) != 0 && access(FP_INSTALLED_BINARY, F_OK) == 0) {
         binary_result = -1;
     }
-    return service_result == 0 && stop_result == 0 && firewall_result == 0 && binary_result == 0
+    return service_result == 0 && stop_result == 0 && firewall_result == 0 && binary_result == 0 &&
+           dns_result == 0
                ? 0
                : -1;
 }

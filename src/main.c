@@ -11,16 +11,15 @@ static void print_usage(const char *program_name) {
     fprintf(stderr,
             "Usage:\n"
             "  %s\n"
-            "  %s enable --proxy IPv4:PORT\n"
+            "  %s enable [--proxy IPv4:PORT]\n"
             "  %s bypass --set IPv4_OR_CIDR[,IPv4_OR_CIDR...]\n"
             "  %s bypass --clear\n"
             "  %s disable\n"
             "  %s status\n"
-            "  %s wsl-dns apply|restore\n"
             "  %s autostart enable|disable\n"
             "  %s uninstall --yes\n",
             program_name, program_name, program_name, program_name, program_name, program_name,
-            program_name, program_name, program_name);
+            program_name, program_name);
 }
 
 static int require_root(void) {
@@ -44,7 +43,11 @@ static void print_status(void) {
     printf("iptables: %s\n", status.firewall_enabled ? "enabled" : "disabled");
     printf("bypass: %s\n", status.config_valid ? status.bypass : "unavailable");
     printf("autostart: %s\n", status.autostart_enabled ? "enabled" : "disabled");
-    puts("coverage: IPv4 TCP only; DNS, UDP, and IPv6 are not proxied");
+    if (fp_is_wsl2()) {
+        printf("WSL DNS: %s\n", fp_wsl_dns_is_managed() ? "managed by free_proxy" : "system resolver");
+    }
+    puts("transparent forwarding: IPv4 TCP");
+    puts("normal system routing: general UDP, IPv6, and ICMP");
 }
 
 int main(int argc, char *argv[]) {
@@ -57,6 +60,14 @@ int main(int argc, char *argv[]) {
         return fp_tui_run();
     }
     if (strcmp(argv[1], "enable") == 0) {
+        if (argc == 2) {
+            if (fp_enable_saved_proxy() != 0) {
+                fputs("Could not enable the saved proxy configuration.\n", stderr);
+                return 1;
+            }
+            puts("Saved proxy configuration enabled.");
+            return 0;
+        }
         if (argc != 4 || strcmp(argv[2], "--proxy") != 0) {
             print_usage(argv[0]);
             return 2;
@@ -119,12 +130,12 @@ int main(int argc, char *argv[]) {
         print_status();
         return 0;
     }
-    if (strcmp(argv[1], "wsl-dns") == 0) {
-        if (argc != 3 || (strcmp(argv[2], "apply") != 0 && strcmp(argv[2], "restore") != 0)) {
-            print_usage(argv[0]);
-            return 2;
+    if (argc == 2 && strcmp(argv[1], "refresh-running") == 0) {
+        if (fp_refresh_running_wsl_proxy() != 0) {
+            fputs("Could not restart the running WSL proxy with the installed binary.\n", stderr);
+            return 1;
         }
-        return fp_wsl_dns(strcmp(argv[2], "restore") == 0) == 0 ? 0 : 1;
+        return 0;
     }
     if (strcmp(argv[1], "run") == 0) {
         int ready_fd = -1;

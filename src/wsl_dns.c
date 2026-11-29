@@ -3,6 +3,8 @@
 #include <arpa/inet.h>
 #include <arpa/nameser.h>
 #include <curl/curl.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <grp.h>
 #include <poll.h>
 #include <signal.h>
@@ -11,8 +13,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define RESOLVER "/etc/resolv.conf"
@@ -20,18 +24,6 @@
 #define MANAGED_LINE "# Managed by free_proxy wsl-dns\n"
 #define LOCAL_DNS "127.77.81.1"
 #define DOH_URL "https://dns.google/dns-query"
-struct https_target {
-    const char *host;
-    const char *url;
-    long status;
-};
-
-static const struct https_target HTTPS_TARGETS[] = {
-    {"www.google.com", "https://www.google.com/generate_204", 204},
-    {"chatgpt.com", "https://chatgpt.com/codex/install.sh", 200},
-};
-
-#define HTTPS_TARGET_COUNT (sizeof(HTTPS_TARGETS) / sizeof(HTTPS_TARGETS[0]))
 
 static bool has_wsl_resolver(void) {
     char target[sizeof(WSL_RESOLVER)];
@@ -41,7 +33,7 @@ static bool has_wsl_resolver(void) {
            memcmp(target, WSL_RESOLVER, (size_t)length) == 0;
 }
 
-static bool has_managed_resolver(void) {
+bool fp_wsl_dns_is_managed(void) {
     struct stat info;
     char line[sizeof(MANAGED_LINE)];
     FILE *file;
@@ -57,84 +49,6 @@ static bool has_managed_resolver(void) {
     matches = fgets(line, sizeof(line), file) != NULL && strcmp(line, MANAGED_LINE) == 0;
     fclose(file);
     return matches;
-}
-
-static size_t discard_body(char *data, size_t size, size_t count, void *context) {
-    (void)data;
-    (void)context;
-    return size * count;
-}
-
-static bool probe(const struct https_target *target, const char *proxy, const char *address) {
-    CURL *curl = curl_easy_init();
-    struct curl_slist *resolve = NULL;
-    char entry[128];
-    long status = 0;
-    bool success = false;
-
-    if (curl == NULL) {
-        return false;
-    }
-    if (address != NULL) {
-        snprintf(entry, sizeof(entry), "%s:443:%s", target->host, address);
-        resolve = curl_slist_append(NULL, entry);
-        if (resolve == NULL) {
-            curl_easy_cleanup(curl);
-            return false;
-        }
-    }
-    if (curl_easy_setopt(curl, CURLOPT_URL, target->url) == CURLE_OK &&
-        curl_easy_setopt(curl, CURLOPT_PROXY, proxy == NULL ? "" : proxy) == CURLE_OK &&
-        curl_easy_setopt(curl, CURLOPT_NOPROXY, proxy == NULL ? "*" : "") == CURLE_OK &&
-        curl_easy_setopt(curl, CURLOPT_RESOLVE, resolve) == CURLE_OK &&
-        curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4) == CURLE_OK &&
-        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) == CURLE_OK &&
-        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 4L) == CURLE_OK &&
-        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 8L) == CURLE_OK &&
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discard_body) == CURLE_OK &&
-        curl_easy_perform(curl) == CURLE_OK &&
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) == CURLE_OK) {
-        success = status == target->status;
-    }
-    curl_easy_cleanup(curl);
-    curl_slist_free_all(resolve);
-    return success;
-}
-
-static bool probe_dns(const struct https_target *target, struct in_addr address) {
-    struct __res_state resolver = {0};
-    unsigned char answer[4096];
-    ns_msg message;
-    int length;
-
-    if (res_ninit(&resolver) != 0) {
-        return false;
-    }
-    resolver.nscount = 1;
-    resolver.nsaddr_list[0] = (struct sockaddr_in){
-        .sin_family = AF_INET, .sin_port = htons(53), .sin_addr = address
-    };
-    resolver.retrans = 5;
-    resolver.retry = 1;
-    length = res_nquery(&resolver, target->host, ns_c_in, ns_t_a, answer, sizeof(answer));
-    res_nclose(&resolver);
-    if (length < 0 || (size_t)length > sizeof(answer) ||
-        ns_initparse(answer, length, &message) != 0) {
-        return false;
-    }
-    for (int index = 0; index < ns_msg_count(message, ns_s_an) && index < 8; ++index) {
-        ns_rr record;
-        char candidate[INET_ADDRSTRLEN];
-
-        if (ns_parserr(&message, ns_s_an, index, &record) == 0 &&
-            ns_rr_type(record) == ns_t_a && ns_rr_class(record) == ns_c_in &&
-            ns_rr_rdlen(record) == sizeof(struct in_addr) &&
-            inet_ntop(AF_INET, ns_rr_rdata(record), candidate, sizeof(candidate)) != NULL &&
-            probe(target, NULL, candidate)) {
-            return true;
-        }
-    }
-    return false;
 }
 
 struct dns_response {
@@ -154,15 +68,15 @@ static size_t receive_dns(char *data, size_t size, size_t count, void *context) 
     return length;
 }
 
-static int query_doh(const char *proxy, const unsigned char *query, size_t length,
+static int query_doh(CURL *curl, const char *proxy, const unsigned char *query, size_t length,
                      struct dns_response *response) {
-    CURL *curl = curl_easy_init();
     struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/dns-message");
     long status = 0;
     int result = -1;
 
     response->length = 0;
-    if (curl != NULL && headers != NULL &&
+    curl_easy_reset(curl);
+    if (headers != NULL &&
         curl_easy_setopt(curl, CURLOPT_URL, DOH_URL) == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_PROXY, proxy) == CURLE_OK &&
         curl_easy_setopt(curl, CURLOPT_NOPROXY, "") == CURLE_OK &&
@@ -180,8 +94,8 @@ static int query_doh(const char *proxy, const unsigned char *query, size_t lengt
         (response->data[2] & 0x80) != 0 && memcmp(query, response->data, 2) == 0) {
         result = (int)response->length;
     }
+    curl_easy_reset(curl);
     curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
     return result;
 }
 
@@ -234,21 +148,36 @@ static int short_response(const unsigned char *query, size_t length, unsigned ch
     return (int)end;
 }
 
-static int forward_dns(const char *proxy, struct __res_state *original,
-                       unsigned char *query, size_t length, struct dns_response *response) {
+struct dns_upstream {
+    const char *proxy;
+    CURL *doh;
+    struct __res_state original;
+    time_t retry_doh_at;
+};
+
+static int forward_dns(struct dns_upstream *upstream, unsigned char *query,
+                       size_t length, struct dns_response *response) {
     ns_msg message;
     ns_rr question;
-    int result;
+    int result = -1;
+    time_t now = time(NULL);
 
     if (ns_initparse(query, (int)length, &message) != 0 ||
         ns_msg_getflag(message, ns_f_qr) || ns_msg_count(message, ns_s_qd) != 1 ||
         ns_parserr(&message, ns_s_qd, 0, &question) != 0) {
         return -1;
     }
-    if (is_local_query(&question, original)) {
-        result = res_nsend(original, query, (int)length, response->data, sizeof(response->data));
-    } else {
-        result = query_doh(proxy, query, length, response);
+    if (!is_local_query(&question, &upstream->original) && now >= upstream->retry_doh_at) {
+        result = query_doh(upstream->doh, upstream->proxy, query, length, response);
+        if (result < 0 || (response->data[3] & 0x0f) == ns_r_servfail ||
+            (response->data[3] & 0x0f) == ns_r_refused) {
+            upstream->retry_doh_at = time(NULL) + 10;
+            result = -1;
+        }
+    }
+    if (result < 0) {
+        result = res_nsend(&upstream->original, query, (int)length,
+                           response->data, sizeof(response->data));
     }
     if (result >= NS_HFIXEDSZ && (size_t)result <= sizeof(response->data)) {
         return result;
@@ -260,15 +189,25 @@ static int open_local_dns(int type) {
     struct sockaddr_in local = {.sin_family = AF_INET, .sin_port = htons(53)};
     int socket_fd = socket(AF_INET, type | SOCK_CLOEXEC, 0);
 
+    int reuse = 1;
+
     (void)inet_pton(AF_INET, LOCAL_DNS, &local.sin_addr);
-    if (socket_fd >= 0 && bind(socket_fd, (struct sockaddr *)&local, sizeof(local)) != 0) {
+    if (socket_fd < 0) {
+        return -1;
+    }
+    if ((type == SOCK_STREAM &&
+         setsockopt(socket_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) != 0) ||
+        bind(socket_fd, (struct sockaddr *)&local, sizeof(local)) != 0) {
+        int error = errno;
+
         close(socket_fd);
+        errno = error;
         return -1;
     }
     return socket_fd;
 }
 
-static void reply_tcp(int listener, const char *proxy, struct __res_state *original) {
+static void reply_tcp(int listener, struct dns_upstream *upstream) {
     struct timeval timeout = {.tv_sec = 2};
     unsigned char query[4096];
     struct dns_response response;
@@ -285,7 +224,7 @@ static void reply_tcp(int listener, const char *proxy, struct __res_state *origi
         length = ntohs(length);
         if (length >= NS_HFIXEDSZ && length <= sizeof(query) &&
             recv(client, query, length, MSG_WAITALL) == length) {
-            result = forward_dns(proxy, original, query, length, &response);
+            result = forward_dns(upstream, query, length, &response);
             if (result > 0) {
                 length = htons((uint16_t)result);
                 if (send(client, &length, sizeof(length), MSG_NOSIGNAL) == sizeof(length)) {
@@ -306,7 +245,7 @@ static void reply_tcp(int listener, const char *proxy, struct __res_state *origi
     close(client);
 }
 
-static void reply_udp(int listener, const char *proxy, struct __res_state *original) {
+static void reply_udp(int listener, struct dns_upstream *upstream) {
     struct sockaddr_in client;
     socklen_t client_length = sizeof(client);
     unsigned char query[4096];
@@ -318,7 +257,7 @@ static void reply_udp(int listener, const char *proxy, struct __res_state *origi
     if (length < NS_HFIXEDSZ) {
         return;
     }
-    result = forward_dns(proxy, original, query, (size_t)length, &response);
+    result = forward_dns(upstream, query, (size_t)length, &response);
     if (result > 512) {
         result = short_response(query, (size_t)length, 0x82, 0x80, &response);
     }
@@ -328,63 +267,87 @@ static void reply_udp(int listener, const char *proxy, struct __res_state *origi
     }
 }
 
-static void serve_dns(int udp, int tcp, const char *proxy, struct __res_state *original) {
+static void serve_dns(int udp, int tcp, struct dns_upstream *upstream) {
     struct pollfd listeners[] = {{.fd = udp, .events = POLLIN}, {.fd = tcp, .events = POLLIN}};
-    time_t startup_deadline = time(NULL) + 90;
-    bool was_managed = false;
 
-    while (true) {
-        if (has_managed_resolver()) {
-            was_managed = true;
-        } else if (was_managed || time(NULL) >= startup_deadline) {
-            return;
-        }
-        if (poll(listeners, 2, 1000) < 0) {
-            return;
-        }
+    while (poll(listeners, 2, -1) > 0) {
         if (listeners[0].revents & POLLIN) {
-            reply_udp(udp, proxy, original);
+            reply_udp(udp, upstream);
         }
         if (listeners[1].revents & POLLIN) {
-            reply_tcp(tcp, proxy, original);
+            reply_tcp(tcp, upstream);
         }
     }
 }
 
-static pid_t start_dns(const char *proxy, int lock_fd) {
-    struct __res_state original = {0};
-    int udp = -1;
-    int tcp = -1;
-    pid_t pid = -1;
+static void run_dns_child(int udp, int tcp, int ready_fd, pid_t parent, const char *proxy) {
+    struct dns_upstream upstream = {.proxy = proxy};
 
-    if (res_ninit(&original) != 0) {
+    /* Capture the WSL resolver before the parent replaces resolv.conf. */
+    (void)signal(SIGTERM, SIG_DFL);
+    (void)signal(SIGINT, SIG_DFL);
+    (void)signal(SIGCHLD, SIG_DFL);
+    if (res_ninit(&upstream.original) != 0 ||
+        setgroups(0, NULL) != 0 || setgid(65534) != 0 || setuid(65534) != 0 ||
+        prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() != parent ||
+        fp_web_probe_init() != 0) {
+        _exit(1);
+    }
+    upstream.original.retrans = 1;
+    upstream.original.retry = 1;
+    upstream.doh = curl_easy_init();
+    if (upstream.doh == NULL || write(ready_fd, "R", 1) != 1) {
+        _exit(1);
+    }
+    close(ready_fd);
+    serve_dns(udp, tcp, &upstream);
+    curl_easy_cleanup(upstream.doh);
+    res_nclose(&upstream.original);
+    _exit(0);
+}
+
+static pid_t start_dns(const char *proxy, int proxy_listener, int proxy_ready_fd) {
+    int ready[2];
+    pid_t parent = getpid();
+    pid_t child = -1;
+    int udp = open_local_dns(SOCK_DGRAM);
+    int tcp = -1;
+
+    if (udp < 0) {
         return -1;
     }
-    original.retrans = 1;
-    original.retry = 1;
-    udp = open_local_dns(SOCK_DGRAM);
     tcp = open_local_dns(SOCK_STREAM);
-    if (udp >= 0 && tcp >= 0 && listen(tcp, 16) == 0) {
-        pid = fork();
-        if (pid == 0) {
-            (void)close(lock_fd);
-            if (setsid() >= 0 && freopen("/dev/null", "r", stdin) != NULL &&
-                freopen("/dev/null", "w", stdout) != NULL &&
-                freopen("/dev/null", "w", stderr) != NULL &&
-                setgroups(0, NULL) == 0 && setgid(65534) == 0 && setuid(65534) == 0) {
-                serve_dns(udp, tcp, proxy, &original);
+    if (tcp >= 0 && listen(tcp, 16) == 0 && pipe2(ready, O_CLOEXEC) == 0) {
+        child = fork();
+        if (child == 0) {
+            close(ready[0]);
+            close(proxy_listener);
+            if (proxy_ready_fd >= 0) {
+                close(proxy_ready_fd);
             }
-            _exit(0);
+            run_dns_child(udp, tcp, ready[1], parent, proxy);
         }
+        close(ready[1]);
+        if (child > 0) {
+            struct pollfd descriptor = {.fd = ready[0], .events = POLLIN};
+            char signal_byte;
+
+            if (poll(&descriptor, 1, 1000) <= 0 ||
+                read(ready[0], &signal_byte, 1) != 1 || signal_byte != 'R') {
+                (void)kill(child, SIGKILL);
+                while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {
+                }
+                child = -1;
+                errno = EIO;
+            }
+        }
+        close(ready[0]);
     }
-    if (udp >= 0) {
-        close(udp);
-    }
+    close(udp);
     if (tcp >= 0) {
         close(tcp);
     }
-    res_nclose(&original);
-    return pid;
+    return child;
 }
 
 static int write_resolver(const char *path, const char *server) {
@@ -421,114 +384,24 @@ static int write_resolver(const char *path, const char *server) {
     return fclose(replacement) == 0 && success ? 0 : -1;
 }
 
-static bool verify_https(const char *proxy) {
-    bool success = true;
-
-    for (size_t index = 0; index < HTTPS_TARGET_COUNT; ++index) {
-        if (!probe(&HTTPS_TARGETS[index], proxy, NULL)) {
-            fprintf(stderr, "%s HTTPS probe failed for %s.\n",
-                    proxy == NULL ? "Transparent" : "SOCKS5", HTTPS_TARGETS[index].host);
-            success = false;
-        }
-    }
-    return success;
-}
-
-static int update_resolver(const char *server) {
+static int update_resolver(bool enable) {
     char directory[] = "/etc/.free_proxy-dns.XXXXXX";
-    char original[sizeof(directory) + sizeof("/original")];
     char replacement[sizeof(directory) + sizeof("/replacement")];
     int result = -1;
 
     if (access(WSL_RESOLVER, R_OK) != 0 || mkdtemp(directory) == NULL) {
-        perror("prepare WSL resolver update");
         return -1;
     }
-    snprintf(original, sizeof(original), "%s/original", directory);
     snprintf(replacement, sizeof(replacement), "%s/replacement", directory);
-    if (symlink(WSL_RESOLVER, original) != 0) {
-        perror("prepare WSL resolver link");
-    } else if (server == NULL) {
-        if (has_managed_resolver() && rename(original, RESOLVER) == 0) {
-            puts("Restored the WSL-generated resolver.");
-            result = 0;
-        } else {
-            fputs("Could not restore the managed resolver.\n", stderr);
+    if (enable) {
+        if (write_resolver(replacement, LOCAL_DNS) == 0 && has_wsl_resolver()) {
+            result = rename(replacement, RESOLVER);
         }
-    } else if (write_resolver(replacement, server) != 0 ||
-               !has_wsl_resolver() || rename(replacement, RESOLVER) != 0) {
-        fputs("Could not replace the WSL-generated resolver.\n", stderr);
-    } else if (verify_https(NULL)) {
-        printf("WSL DNS now uses %s. Restore with: sudo free_proxy wsl-dns restore\n", server);
-        result = 0;
-    } else if (rename(original, RESOLVER) == 0) {
-        fputs("System HTTPS verification failed. Restored the original resolver.\n", stderr);
-    } else {
-        fprintf(stderr, "System HTTPS verification failed. Restore the resolver from %s.\n",
-                original);
-        return -1;
+    } else if (symlink(WSL_RESOLVER, replacement) == 0 && fp_wsl_dns_is_managed()) {
+        result = rename(replacement, RESOLVER);
     }
-    (void)unlink(original);
     (void)unlink(replacement);
     (void)rmdir(directory);
-    return result;
-}
-
-static int repair_dns(int lock_fd) {
-    struct fp_config config;
-    char server[INET_ADDRSTRLEN];
-    char proxy[sizeof("socks5h://") + INET_ADDRSTRLEN + sizeof(":65535")];
-    struct in_addr local;
-    pid_t dns_pid;
-    int result;
-
-    if (fp_web_probe_init() != 0) {
-        fputs("Could not initialize HTTPS verification.\n", stderr);
-        return -1;
-    }
-    if (verify_https(NULL)) {
-        puts("System DNS and HTTPS already work.");
-        return 0;
-    }
-    if (!has_wsl_resolver()) {
-        fputs("Current resolver is not the WSL-generated link. Existing configuration preserved.\n",
-              stderr);
-        return -1;
-    }
-    if (fp_config_load(&config) != 0 ||
-        inet_ntop(AF_INET, &config.proxy_addr, server, sizeof(server)) == NULL) {
-        fputs("Configure the existing SOCKS5 proxy first.\n", stderr);
-        return -1;
-    }
-    snprintf(proxy, sizeof(proxy), "socks5h://%s:%u", server, config.proxy_port);
-    if (!fp_daemon_matches_config(&config) || !fp_firewall_is_enabled(&config) ||
-        !verify_https(proxy)) {
-        fputs("The configured proxy must be active and pass the SOCKS5 HTTPS probe.\n", stderr);
-        return -1;
-    }
-    dns_pid = start_dns(proxy, lock_fd);
-    if (dns_pid < 0) {
-        fprintf(stderr, "Could not start the local DNS listener at %s:53. Existing resolver preserved.\n",
-                LOCAL_DNS);
-        return -1;
-    }
-    (void)inet_pton(AF_INET, LOCAL_DNS, &local);
-    result = 0;
-    for (size_t index = 0; index < HTTPS_TARGET_COUNT; ++index) {
-        if (!probe_dns(&HTTPS_TARGETS[index], local)) {
-            fprintf(stderr, "Could not verify DNS-over-HTTPS and transparent access for %s.\n",
-                    HTTPS_TARGETS[index].host);
-            result = -1;
-        }
-    }
-    if (result == 0) {
-        result = update_resolver(LOCAL_DNS);
-    } else {
-        fputs("Existing resolver preserved.\n", stderr);
-    }
-    if (result != 0 && !has_managed_resolver()) {
-        (void)kill(dns_pid, SIGTERM);
-    }
     return result;
 }
 
@@ -539,24 +412,35 @@ bool fp_is_wsl2(void) {
            strcasestr(kernel.release, "wsl") != NULL;
 }
 
-int fp_wsl_dns(bool restore) {
-    int lock_fd;
-    int result;
+int fp_wsl_dns_restore(void) {
+    return fp_wsl_dns_is_managed() ? update_resolver(false) : 0;
+}
 
-    if (!fp_is_wsl2()) {
-        fputs("WSL 2 kernel not detected.\n", stderr);
+pid_t fp_wsl_dns_start(const struct fp_config *config, int listener, int ready_fd) {
+    char address[INET_ADDRSTRLEN];
+    char proxy[sizeof("socks5h://") + INET_ADDRSTRLEN + sizeof(":65535")];
+    pid_t child;
+
+    if (fp_wsl_dns_restore() != 0) {
         return -1;
     }
-    lock_fd = fp_lock_acquire();
-    if (lock_fd < 0) {
-        perror("lock free_proxy");
+    /* Leave other resolver managers and user-supplied DNS alone. */
+    if (!has_wsl_resolver()) {
+        return 0;
+    }
+    if (inet_ntop(AF_INET, &config->proxy_addr, address, sizeof(address)) == NULL) {
         return -1;
     }
-    if (restore) {
-        result = has_wsl_resolver() ? 0 : update_resolver(NULL);
-    } else {
-        result = repair_dns(lock_fd);
+    snprintf(proxy, sizeof(proxy), "socks5h://%s:%u", address, config->proxy_port);
+    child = start_dns(proxy, listener, ready_fd);
+    if (child < 0) {
+        return -1;
     }
-    fp_lock_release(lock_fd);
-    return result;
+    if (update_resolver(true) != 0) {
+        (void)kill(child, SIGTERM);
+        while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {
+        }
+        return -1;
+    }
+    return child;
 }

@@ -82,6 +82,13 @@ int fp_autostart_is_enabled(void) {
     return waitpid(pid, &status, 0) >= 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
+int fp_autostart_restart_running(void) {
+    if (run_systemctl("is-active") != 0) {
+        return 1;
+    }
+    return run_systemctl("try-restart");
+}
+
 int fp_autostart_enable(void) {
     if (!fp_config_exists()) {
         return -1;

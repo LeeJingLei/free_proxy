@@ -46,6 +46,8 @@ sudo make install
 
 安装后的命令为 `/usr/local/bin/free_proxy`。
 
+在 WSL 2 上，升级安装会自动重启仍在运行的旧版转发服务，并沿用已保存的 SOCKS5 配置。
+
 ### 3. 配置并启用
 
 打开交互式控制界面：
@@ -64,6 +66,11 @@ iptables  已启用
 按 `q` 退出控制界面。退出界面不会关闭已经启用的代理。
 
 `free_proxy` 只有在新的转发服务已绑定本地监听端口并完整安装防火墙规则后才报告成功。修改代理地址或端口时，会先停止旧转发服务，再启动新服务。
+
+在使用 WSL 自动生成的 DNS 的 WSL 2 上，启用代理时也会自动启动本地 DNS 转发。
+公网 DNS 通过现有 SOCKS5 访问 Google DNS-over-HTTPS。搜索域、常见局域网域名
+和反向查询仍使用原 WSL DNS。加密 DNS 暂时不可用时，程序回退到原 DNS。
+停用时恢复原 DNS 配置。该行为也适用于已开启的 systemd 自启。
 
 ## 交互式控制界面
 
@@ -169,20 +176,12 @@ curl -4 https://api.ipify.org
 | 无法开启开机自启 | 在 systemd 主机上先执行 `sudo make install`，并使用 `/usr/local/bin/free_proxy`，不要只运行 `build/free_proxy`。无 systemd 时会干净跳过开机自启。 |
 | 停用或卸载失败 | 再执行 `sudo free_proxy disable` 或 `sudo make uninstall`。现已兼容路径不一致或 `(deleted)` 二进制；若仍失败，检查 `12345` 端口和 `FPROXY_OUT` 规则。 |
 
-如果 WSL 2 能通过显式 SOCKS5 请求访问网页，但系统 DNS 解析后透明转发失败，
-可运行 `sudo free_proxy wsl-dns apply`。程序会自动识别 WSL 2，并在本地
-`127.77.81.1:53` 启动 DNS 转发，通过现有 SOCKS5 访问 Google DNS-over-HTTPS。
-单标签名称、搜索域、常见局域网域名和反向查询仍交给原 WSL DNS。
-程序只接管指向 `/mnt/wsl/resolv.conf` 的 WSL 生成链接，并在切换前后验证
-Google 连通性和 Codex 安装脚本的 HTTPS 请求。切换后验证失败时会恢复原链接。
-可用 `sudo free_proxy wsl-dns restore` 手动恢复。该命令不修改
-`/etc/wsl.conf`，因此 WSL 重启后可能需要重新运行。
 | `apt` 可用但 `ping` 失败 | 这是预期行为：`ping` 使用 ICMP，当前 TCP 代理无法处理。 |
 
 ## 限制
 
 - 仅代理本机发起的 IPv4 TCP 流量。
-- DNS、UDP（包括 QUIC）、IPv6 和 ICMP 不走代理。
+- WSL 2 可自动转发系统 DNS。普通 UDP（包括 QUIC）、IPv6 和 ICMP（例如 `ping`）继续使用系统路由。
 - 用户设置的直连 IPv4/CIDR 会在重定向规则之前匹配，因此不经过 SOCKS5。
 - 进入虚拟机的入站连接（包括 SSH 登录）不会被重定向。
 - 不支持 SOCKS5 用户名/密码认证，也不支持将代理服务器写为域名。

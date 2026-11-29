@@ -47,6 +47,8 @@ must already be installed. To check without automatic installation, run
 
 The installed command is `/usr/local/bin/free_proxy`.
 
+On WSL 2, installation restarts an already running older forwarder with its saved SOCKS5 configuration.
+
 ### 3. Configure and enable
 
 Open the interactive controller:
@@ -65,6 +67,11 @@ iptables      enabled
 Press `q` to exit the controller. The proxy remains enabled after the controller exits.
 
 `free_proxy` waits until the replacement forwarder has bound its local listener and installed complete firewall rules before reporting success. When you change the proxy address or port, the old forwarder is stopped before the new one starts.
+
+On WSL 2 with the WSL-generated resolver, enabling the proxy starts local DNS forwarding automatically.
+Public lookups use Google DNS-over-HTTPS via SOCKS5. Search domains, common LAN names, and reverse lookups
+use the original WSL DNS, which also serves as the fallback if encrypted DNS becomes unavailable.
+Stopping the forwarder restores the original resolver. The same behavior applies at systemd startup.
 
 ## Interactive controller
 
@@ -174,7 +181,7 @@ Check the host proxy dashboard or connection log to confirm that the request rea
 ## Limitations
 
 - Only locally initiated IPv4 TCP traffic is proxied.
-- DNS, UDP (including QUIC), IPv6, and ICMP are not proxied.
+- WSL 2 supports automatic system DNS forwarding. General UDP (including QUIC), IPv6, and ICMP (including `ping`) continue to use the system routes.
 - User-configured direct IPv4/CIDR destinations are matched before redirection and do not use SOCKS5.
 - Inbound connections, including SSH sessions into the VM, are not redirected.
 - SOCKS5 username/password authentication and proxy hostnames are not supported.

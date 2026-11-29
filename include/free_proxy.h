@@ -210,10 +210,14 @@ pid_t fp_read_pid(void);
 int fp_write_pid(const struct fp_config *config);
 void fp_remove_pid(void);
 bool fp_daemon_matches_config(const struct fp_config *config);
+bool fp_daemon_manages_wsl_dns(void);
 
 int fp_proxy_run(const struct fp_config *config, int ready_fd);
-int fp_wsl_dns(bool restore);
 bool fp_is_wsl2(void);
+bool fp_wsl_dns_is_managed(void);
+pid_t fp_wsl_dns_start(const struct fp_config *config, int listener, int ready_fd);
+int fp_wsl_dns_restore(void);
+int fp_refresh_running_wsl_proxy(void);
 int fp_socks5_drain_bind(int socket_fd);
 
 struct fp_stats_conn_view {
@@ -264,6 +268,7 @@ int fp_autostart_enable(void);
 int fp_autostart_disable(void);
 int fp_autostart_is_enabled(void);
 int fp_autostart_remove(void);
+int fp_autostart_restart_running(void);
 
 int fp_enable_proxy(const char *proxy);
 int fp_enable_saved_proxy(void);

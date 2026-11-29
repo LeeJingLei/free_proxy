@@ -15,10 +15,12 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t keep_running = 1;
 static volatile sig_atomic_t active_clients = 0;
+static volatile sig_atomic_t dns_child = 0;
 
 static void stop_proxy(int signal_number) {
     (void)signal_number;
@@ -31,6 +33,10 @@ static void reap_clients(int signal_number) {
 
     (void)signal_number;
     while ((child = waitpid(-1, NULL, WNOHANG)) > 0) {
+        if (child == dns_child) {
+            dns_child = 0;
+            continue;
+        }
         fp_stats_clear_pid(child);
         if (active_clients > 0) {
             --active_clients;
@@ -257,6 +263,38 @@ static void signal_ready(int ready_fd, char value) {
     }
 }
 
+static pid_t start_wsl_dns(const struct fp_config *config, int listener, int ready_fd,
+                           const sigset_t *child_signal_mask) {
+    sigset_t previous_mask;
+    pid_t child;
+
+    if (sigprocmask(SIG_BLOCK, child_signal_mask, &previous_mask) != 0) {
+        return -1;
+    }
+    child = fp_wsl_dns_start(config, listener, ready_fd);
+    if (child > 0) {
+        dns_child = child;
+    }
+    (void)sigprocmask(SIG_SETMASK, &previous_mask, NULL);
+    return child;
+}
+
+static int stop_wsl_dns(const sigset_t *child_signal_mask) {
+    sigset_t previous_mask;
+    int result = fp_wsl_dns_restore();
+
+    if (sigprocmask(SIG_BLOCK, child_signal_mask, &previous_mask) == 0) {
+        if (dns_child > 0) {
+            (void)kill((pid_t)dns_child, SIGTERM);
+            while (waitpid((pid_t)dns_child, NULL, 0) < 0 && errno == EINTR) {
+            }
+            dns_child = 0;
+        }
+        (void)sigprocmask(SIG_SETMASK, &previous_mask, NULL);
+    }
+    return result;
+}
+
 int fp_proxy_run(const struct fp_config *config, int ready_fd) {
     int listener;
     int option = 1;
@@ -268,14 +306,16 @@ int fp_proxy_run(const struct fp_config *config, int ready_fd) {
 
     struct sigaction child_action = {.sa_handler = reap_clients};
     sigset_t child_signal_mask;
+    bool wsl = fp_is_wsl2();
+    bool dns_failure_reported = false;
+    time_t next_dns_attempt = 0;
+    int result = 0;
 
     keep_running = 1;
     active_clients = 0;
+    dns_child = 0;
     signal(SIGTERM, stop_proxy);
     signal(SIGINT, stop_proxy);
-    sigemptyset(&child_action.sa_mask);
-    child_action.sa_flags = SA_RESTART | SA_NOCLDSTOP;
-    (void)sigaction(SIGCHLD, &child_action, NULL);
     sigemptyset(&child_signal_mask);
     sigaddset(&child_signal_mask, SIGCHLD);
     listener = socket(AF_INET, SOCK_STREAM, 0);
@@ -296,14 +336,32 @@ int fp_proxy_run(const struct fp_config *config, int ready_fd) {
         signal_ready(ready_fd, 'E');
         return -1;
     }
-    signal_ready(ready_fd, 'R');
-    while (keep_running) {
+    sigemptyset(&child_action.sa_mask);
+    child_action.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+    (void)sigaction(SIGCHLD, &child_action, NULL);
+    do {
         struct pollfd listener_poll = {.fd = listener, .events = POLLIN};
-        int poll_result = poll(&listener_poll, 1, 500);
+        int poll_result;
         int client_fd;
         pid_t child;
         sigset_t previous_signal_mask;
 
+        if (keep_running && wsl && dns_child == 0 && time(NULL) >= next_dns_attempt) {
+            pid_t child_pid = start_wsl_dns(config, listener, ready_fd, &child_signal_mask);
+
+            if (child_pid < 0 && !dns_failure_reported) {
+                fputs("Could not activate WSL DNS; keeping the system resolver. Will retry.\n",
+                      stderr);
+            }
+            dns_failure_reported = child_pid < 0;
+            next_dns_attempt = time(NULL) + 5;
+        }
+        signal_ready(ready_fd, 'R');
+        ready_fd = -1;
+        if (!keep_running) {
+            break;
+        }
+        poll_result = poll(&listener_poll, 1, 500);
         if (poll_result == 0) {
             continue;
         }
@@ -311,20 +369,16 @@ int fp_proxy_run(const struct fp_config *config, int ready_fd) {
             if (errno == EINTR) {
                 continue;
             }
-            close(listener);
-            fp_remove_pid();
-            fp_stats_close();
-            return -1;
+            result = -1;
+            break;
         }
         client_fd = accept(listener, NULL, NULL);
         if (client_fd < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            close(listener);
-            fp_remove_pid();
-            fp_stats_close();
-            return -1;
+            result = -1;
+            break;
         }
         if (active_clients >= FP_MAX_CLIENTS) {
             close(client_fd);
@@ -341,7 +395,7 @@ int fp_proxy_run(const struct fp_config *config, int ready_fd) {
             (void)signal(SIGTERM, SIG_DFL);
             (void)signal(SIGINT, SIG_DFL);
             (void)sigprocmask(SIG_SETMASK, &previous_signal_mask, NULL);
-    if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() != parent_pid) {
+            if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || getppid() != parent_pid) {
                 close(client_fd);
                 _exit(1);
             }
@@ -354,9 +408,13 @@ int fp_proxy_run(const struct fp_config *config, int ready_fd) {
         }
         (void)sigprocmask(SIG_SETMASK, &previous_signal_mask, NULL);
         close(client_fd);
+    } while (keep_running);
+    if (wsl && stop_wsl_dns(&child_signal_mask) != 0) {
+        fputs("Could not restore the original WSL DNS resolver.\n", stderr);
+        result = -1;
     }
     close(listener);
     fp_remove_pid();
     fp_stats_close();
-    return 0;
+    return result;
 }

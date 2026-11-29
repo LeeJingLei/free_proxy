@@ -85,7 +85,7 @@ dependencies:
 $(BUILD_DIR):
 	mkdir -p $@
 
-$(BUILD_DIR)/%.o: src/%.c | dependencies $(BUILD_DIR)
+$(BUILD_DIR)/%.o: src/%.c include/free_proxy.h | dependencies $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 $(TARGET): $(OBJECTS)
@@ -101,6 +101,7 @@ install: $(TARGET)
 	install -Dm755 $(TARGET) /usr/local/bin/free_proxy
 	install -Dm644 systemd/free_proxy.service /etc/systemd/system/free_proxy.service
 	-systemctl daemon-reload
+	/usr/local/bin/free_proxy refresh-running
 
 uninstall:
 	-/usr/local/bin/free_proxy uninstall --yes
