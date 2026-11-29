@@ -87,6 +87,7 @@ enum fp_test_site_state {
 };
 
 struct fp_test_site_result {
+    char error[80];
     char name[32];
     char domain[64];
     enum fp_test_site_state state;
@@ -110,6 +111,7 @@ struct fp_test_report {
 };
 
 struct fp_test_progress_event {
+    char error[80];
     enum fp_test_phase phase;
     size_t index;
     size_t total;
@@ -211,6 +213,7 @@ bool fp_daemon_matches_config(const struct fp_config *config);
 
 int fp_proxy_run(const struct fp_config *config, int ready_fd);
 int fp_wsl_dns(bool restore);
+bool fp_is_wsl2(void);
 int fp_socks5_drain_bind(int socket_fd);
 
 struct fp_stats_conn_view {
@@ -244,6 +247,9 @@ void fp_stats_clear_pid(pid_t pid);
 int fp_stats_snapshot(struct fp_stats_snapshot *snapshot);
 
 int fp_web_probe_init(void);
+int fp_web_probe_with_details(const char *domain, unsigned short port, int timeout_ms,
+                              int *latency_ms, atomic_bool *cancel_flag,
+                              char *error, size_t error_size);
 int fp_web_probe(const char *domain, unsigned short port, int *latency_ms,
                  atomic_bool *cancel_flag);
 

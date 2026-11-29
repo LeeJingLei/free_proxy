@@ -351,13 +351,9 @@ static int listener_ready(void) {
     return 0;
 }
 
-static int measure_web_response_once(const char *domain, unsigned short port,
-                                     int *latency_ms, atomic_bool *cancel_flag) {
-    return fp_web_probe(domain, port, latency_ms, cancel_flag);
-}
-
 static int measure_latency(const char *domain, unsigned short port, size_t sample_total,
-                           int *latency_ms, atomic_bool *cancel_flag) {
+                           int timeout_ms, int *latency_ms, atomic_bool *cancel_flag,
+                           char *error, size_t error_size) {
     enum { FP_LATENCY_SAMPLE_COUNT = 3 };
     int samples[FP_LATENCY_SAMPLE_COUNT];
     size_t sample;
@@ -366,8 +362,8 @@ static int measure_latency(const char *domain, unsigned short port, size_t sampl
         return -1;
     }
     for (sample = 0; sample < sample_total; ++sample) {
-        int result =
-            measure_web_response_once(domain, port, &samples[sample], cancel_flag);
+        int result = fp_web_probe_with_details(domain, port, timeout_ms, &samples[sample],
+                                               cancel_flag, error, error_size);
 
         if (result != 0) {
             return result;
@@ -567,6 +563,8 @@ static int run_site_tests(enum fp_test_mode mode, struct fp_test_report *report,
                           void *context, atomic_bool *cancel_flag) {
     enum fp_test_phase phase =
         mode == FP_TEST_MODE_LATENCY ? FP_TEST_PHASE_LATENCY : FP_TEST_PHASE_CONNECTIVITY;
+    /* WSL may need a separate trip through SOCKS5 for each DNS lookup. */
+    int timeout_ms = mode == FP_TEST_MODE_CONNECTIVITY && fp_is_wsl2() ? 8000 : FP_TEST_TIMEOUT_MS;
     size_t index;
 
     for (index = 0; index < report->site_count; ++index) {
@@ -591,8 +589,8 @@ static int run_site_tests(enum fp_test_mode mode, struct fp_test_report *report,
 
         /* Every sample waits for a real HTTP(S) response over a fresh transparent connection. */
         result = measure_latency(SITE_TARGETS[index].domain, SITE_TARGETS[index].port,
-                                 mode == FP_TEST_MODE_LATENCY ? 3U : 1U, &latency_ms,
-                                 cancel_flag);
+                                 mode == FP_TEST_MODE_LATENCY ? 3U : 1U, timeout_ms,
+                                 &latency_ms, cancel_flag, event.error, sizeof(event.error));
         if (result == -2 || cancelled(cancel_flag)) {
             report->cancelled = true;
             report->sites[index].state = FP_TEST_SITE_CANCELLED;
@@ -609,6 +607,8 @@ static int run_site_tests(enum fp_test_mode mode, struct fp_test_report *report,
             append_failed(report, report->sites[index].domain);
             event.state = FP_TEST_SITE_FAIL;
             event.latency_ms = -1;
+            snprintf(report->sites[index].error, sizeof(report->sites[index].error),
+                     "%s", event.error);
         }
         emit_event(on_event, context, &event);
     }

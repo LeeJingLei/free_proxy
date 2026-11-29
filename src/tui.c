@@ -443,9 +443,9 @@ static void draw_completed_test_results(enum fp_ui_language language, enum fp_te
                            item->name, item->latency_ms);
         } else {
             (void)snprintf(line, sizeof(line),
-                           language == FP_UI_LANGUAGE_ZH ? "%2zu. %-18.18s 失败" :
-                                                           "%2zu. %-18.18s FAIL",
-                           item->index, item->name);
+                           language == FP_UI_LANGUAGE_ZH ? "%2zu. %-18.18s 失败 %s" :
+                                                           "%2zu. %-18.18s FAIL %s",
+                           item->index, item->name, item->error);
         }
         mvprintw(first_row++, 4, "%.*s", COLS - 8, line);
     }
@@ -623,7 +623,11 @@ static void draw_test_results(enum fp_ui_language language, const struct fp_test
                 if (site->state == FP_TEST_SITE_OK) {
                     mvprintw(row++, 6, "%-18s %4d ms", site->name, site->latency_ms);
                 } else if (site->state == FP_TEST_SITE_FAIL) {
-                    mvprintw(row++, 6, "%-18s FAIL", site->name);
+                    char failure[120];
+
+                    (void)snprintf(failure, sizeof(failure), "%-18s %s %s", site->name,
+                                   language == FP_UI_LANGUAGE_ZH ? "失败" : "FAIL", site->error);
+                    mvprintw(row++, 6, "%.*s", COLS > 8 ? COLS - 8 : 0, failure);
                 }
             }
         } else {

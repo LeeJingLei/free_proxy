@@ -503,13 +503,18 @@ static int repair_dns(int lock_fd) {
     return result;
 }
 
-int fp_wsl_dns(bool restore) {
+bool fp_is_wsl2(void) {
     struct utsname kernel;
+
+    return uname(&kernel) == 0 && strcasestr(kernel.release, "microsoft") != NULL &&
+           strcasestr(kernel.release, "wsl") != NULL;
+}
+
+int fp_wsl_dns(bool restore) {
     int lock_fd;
     int result;
 
-    if (uname(&kernel) != 0 || strcasestr(kernel.release, "microsoft") == NULL ||
-        strcasestr(kernel.release, "wsl") == NULL) {
+    if (!fp_is_wsl2()) {
         fputs("WSL 2 kernel not detected.\n", stderr);
         return -1;
     }

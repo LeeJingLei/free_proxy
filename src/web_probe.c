@@ -38,10 +38,12 @@ static int probe_progress(void *context, curl_off_t download_total, curl_off_t d
            atomic_load_explicit(progress->cancel_flag, memory_order_acquire);
 }
 
-int fp_web_probe(const char *domain, unsigned short port, int *latency_ms,
-                 atomic_bool *cancel_flag) {
+int fp_web_probe_with_details(const char *domain, unsigned short port, int timeout_ms,
+                              int *latency_ms, atomic_bool *cancel_flag,
+                              char *error, size_t error_size) {
     struct web_probe_progress progress = {.cancel_flag = cancel_flag};
     char url[384];
+    char curl_error[CURL_ERROR_SIZE] = "";
     CURL *handle = NULL;
     CURLcode result = CURLE_FAILED_INIT;
     double first_byte_seconds = 0.0;
@@ -49,6 +51,9 @@ int fp_web_probe(const char *domain, unsigned short port, int *latency_ms,
     int written;
     int status = -1;
 
+    if (error_size > 0) {
+        error[0] = '\0';
+    }
     if (domain == NULL || domain[0] == '\0' || port == 0 || latency_ms == NULL ||
         fp_web_probe_init() != 0) {
         return -1;
@@ -68,10 +73,11 @@ int fp_web_probe(const char *domain, unsigned short port, int *latency_ms,
     }
 
     if (curl_easy_setopt(handle, CURLOPT_URL, url) != CURLE_OK ||
+        curl_easy_setopt(handle, CURLOPT_ERRORBUFFER, curl_error) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_NOBODY, 1L) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 0L) != CURLE_OK ||
-        curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, (long)FP_TEST_TIMEOUT_MS) != CURLE_OK ||
-        curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, (long)FP_TEST_TIMEOUT_MS) != CURLE_OK ||
+        curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, (long)timeout_ms) != CURLE_OK ||
+        curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, (long)timeout_ms) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4) != CURLE_OK ||
         curl_easy_setopt(handle, CURLOPT_PROXY, "") != CURLE_OK ||
@@ -105,6 +111,19 @@ int fp_web_probe(const char *domain, unsigned short port, int *latency_ms,
     status = 0;
 
 done:
+    if (status == -1 && error_size > 0) {
+        const char *message = curl_error[0] != '\0' ? curl_error :
+            (result == CURLE_OK ? "Invalid HTTP response" : curl_easy_strerror(result));
+
+        snprintf(error, error_size, "%s", message);
+    }
     curl_easy_cleanup(handle);
     return status;
+}
+
+
+int fp_web_probe(const char *domain, unsigned short port, int *latency_ms,
+                 atomic_bool *cancel_flag) {
+    return fp_web_probe_with_details(domain, port, FP_TEST_TIMEOUT_MS, latency_ms,
+                                     cancel_flag, NULL, 0);
 }
