@@ -2,7 +2,7 @@ CC ?= cc
 CPPFLAGS := -D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L -Iinclude
 CFLAGS := -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror
 LDLIBS := -lncursesw -lcurl -lpthread -lresolv
-TEST_LDLIBS := -lcurl -lpthread
+TEST_LDLIBS := -lcurl -lpthread -lresolv
 
 APT_GET ?= apt-get
 AUTO_INSTALL_DEPS ?= 1
@@ -91,7 +91,7 @@ $(BUILD_DIR)/%.o: src/%.c include/free_proxy.h | dependencies $(BUILD_DIR)
 $(TARGET): $(OBJECTS)
 	$(CC) $^ $(LDLIBS) -o $@
 
-$(TEST_TARGET): tests/test_unit.c src/config.c src/socks5.c src/web_probe.c | dependencies $(BUILD_DIR)
+$(TEST_TARGET): tests/test_unit.c src/config.c src/socks5.c src/web_probe.c src/wsl_dns.c | dependencies $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $^ $(TEST_LDLIBS) -o $@
 
 test: $(TEST_TARGET)

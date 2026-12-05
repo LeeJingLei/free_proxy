@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <sys/types.h>
 
 #define FP_CONFIG_DIR "/etc/free_proxy"
@@ -217,6 +218,7 @@ int fp_proxy_run(const struct fp_config *config, int ready_fd);
 bool fp_is_wsl2(void);
 bool fp_wsl_dns_is_managed(void);
 bool fp_wsl_dns_has_generated_link(void);
+int fp_wsl_dns_write_resolver(FILE *original, FILE *replacement, const char *server);
 pid_t fp_wsl_dns_start(const struct fp_config *config, int listener, int ready_fd);
 int fp_wsl_dns_restore(void);
 int fp_refresh_running_wsl_proxy(void);

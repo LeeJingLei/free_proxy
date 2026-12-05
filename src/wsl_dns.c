@@ -270,7 +270,15 @@ static void reply_udp(int listener, struct dns_upstream *upstream) {
 static void serve_dns(int udp, int tcp, struct dns_upstream *upstream) {
     struct pollfd listeners[] = {{.fd = udp, .events = POLLIN}, {.fd = tcp, .events = POLLIN}};
 
-    while (poll(listeners, 2, -1) > 0) {
+    for (;;) {
+        int ready = poll(listeners, 2, -1);
+
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
         if (listeners[0].revents & POLLIN) {
             reply_udp(udp, upstream);
         }
@@ -350,12 +358,35 @@ static pid_t start_dns(const char *proxy, int proxy_listener, int proxy_ready_fd
     return child;
 }
 
-static int write_resolver(const char *path, const char *server) {
-    FILE *original = fopen(WSL_RESOLVER, "r");
-    FILE *replacement;
+int fp_wsl_dns_write_resolver(FILE *original, FILE *replacement, const char *server) {
     char *line = NULL;
     size_t capacity = 0;
     bool success;
+
+    if (original == NULL || replacement == NULL || server == NULL || server[0] == '\0') {
+        return -1;
+    }
+    success = fprintf(replacement, MANAGED_LINE "nameserver %s\n", server) >= 0;
+    while (success && getline(&line, &capacity, original) >= 0) {
+        char *setting = line + strspn(line, " \t");
+        size_t key_length = strcspn(setting, " \t\r\n");
+
+        /* Do not keep upstream nameservers; async resolvers (e.g. hickory-dns) would race them. */
+        if ((key_length == 6 && (strncmp(setting, "search", key_length) == 0 ||
+                                 strncmp(setting, "domain", key_length) == 0)) ||
+            (key_length == 7 && strncmp(setting, "options", key_length) == 0)) {
+            success = fputs(line, replacement) != EOF;
+        }
+    }
+    success = success && feof(original) && !ferror(original);
+    free(line);
+    return success && fflush(replacement) == 0 ? 0 : -1;
+}
+
+static int write_resolver(const char *path, const char *server) {
+    FILE *original = fopen(WSL_RESOLVER, "r");
+    FILE *replacement;
+    int result;
 
     if (original == NULL) {
         return -1;
@@ -365,23 +396,12 @@ static int write_resolver(const char *path, const char *server) {
         fclose(original);
         return -1;
     }
-    success = fprintf(replacement, MANAGED_LINE "nameserver %s\n", server) >= 0;
-    while (success && getline(&line, &capacity, original) >= 0) {
-        char *setting = line + strspn(line, " \t");
-        size_t key_length = strcspn(setting, " \t");
-
-        if ((key_length == 10 && strncmp(setting, "nameserver", key_length) == 0) ||
-            (key_length == 6 && (strncmp(setting, "search", key_length) == 0 ||
-                                 strncmp(setting, "domain", key_length) == 0)) ||
-            (key_length == 7 && strncmp(setting, "options", key_length) == 0)) {
-            success = fputs(line, replacement) != EOF;
-        }
+    result = fp_wsl_dns_write_resolver(original, replacement, server);
+    if (result == 0 && fchmod(fileno(replacement), 0644) != 0) {
+        result = -1;
     }
-    success = success && feof(original) && !ferror(original) &&
-              fchmod(fileno(replacement), 0644) == 0;
-    free(line);
     fclose(original);
-    return fclose(replacement) == 0 && success ? 0 : -1;
+    return fclose(replacement) == 0 && result == 0 ? 0 : -1;
 }
 
 static int update_resolver(bool enable) {
